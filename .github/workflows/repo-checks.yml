@@ -1,0 +1,117 @@
+name: Repository checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  repository-hygiene:
+    name: Repository hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Verify required project files
+        shell: bash
+        run: |
+          set -euo pipefail
+          required=(
+            "README.md"
+            ".gitignore"
+            "docs/analysis_notes.md"
+            "scripts/01_create_seurat_object.R"
+            "scripts/02_qc_cluster_marker.R"
+          )
+          for file in "${required[@]}"; do
+            if [[ ! -s "$file" ]]; then
+              echo "::error::Required file is missing or empty: $file"
+              exit 1
+            fi
+            echo "OK: $file"
+          done
+
+      - name: Verify large or private inputs are not tracked
+        shell: bash
+        run: |
+          set -euo pipefail
+          forbidden='\.(fastq|fq|bam|sam|cram|h5|h5ad|h5seurat|loom|rds|mtx|gz|tar|zip)$'
+          if git ls-files | grep -E "$forbidden"; then
+            echo "::error::A forbidden sequencing, single-cell or archive file is tracked."
+            exit 1
+          fi
+
+          tracked_data="$(git ls-files -- 'data/raw/*' 'results/objects/*' | grep -v '/\.gitkeep$' || true)"
+          if [[ -n "$tracked_data" ]]; then
+            echo "::error::Real data or result objects must stay outside Git."
+            echo "$tracked_data"
+            exit 1
+          fi
+
+          max_bytes=1048576
+          while IFS= read -r -d '' file; do
+            size="$(stat -c '%s' "$file")"
+            if (( size > max_bytes )); then
+              echo "::error::Tracked file exceeds 1 MiB: $file ($size bytes)"
+              exit 1
+            fi
+          done < <(git ls-files -z)
+
+          echo "All tracked files are small, text-oriented project assets."
+
+      - name: Verify .gitignore blocks data and generated objects
+        shell: bash
+        run: |
+          set -euo pipefail
+          samples=(
+            "data/raw/sample.rds"
+            "data/raw/filtered_feature_bc_matrix/matrix.mtx.gz"
+            "results/objects/02_processed_seurat_object.rds"
+            "figures/tmp/scratch.pdf"
+          )
+          for sample in "${samples[@]}"; do
+            if git check-ignore --no-index -q "$sample"; then
+              echo "Ignored as expected: $sample"
+            else
+              echo "::error::Expected path is not ignored: $sample"
+              exit 1
+            fi
+          done
+
+          for placeholder in "data/raw/.gitkeep" "results/objects/.gitkeep"; do
+            if git check-ignore --no-index -q "$placeholder"; then
+              echo "::error::Directory placeholder should remain trackable: $placeholder"
+              exit 1
+            fi
+          done
+          echo "Ignore rules protect local data while keeping the folder skeleton."
+
+  r-syntax:
+    name: R syntax
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up R
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+          use-public-rspm: true
+
+      - name: Parse R scripts without running the analysis
+        shell: Rscript {0}
+        run: |
+          scripts <- sort(list.files("scripts", pattern = "[.]R$", full.names = TRUE))
+          expected <- c("scripts/01_create_seurat_object.R", "scripts/02_qc_cluster_marker.R")
+          stopifnot(identical(scripts, expected))
+          for (script in scripts) {
+            parse(file = script)
+            cat("R syntax OK:", script, "\n")
+          }
